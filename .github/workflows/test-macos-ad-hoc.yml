@@ -73,7 +73,7 @@ jobs:
           trap 'hdiutil detach "$mount_dir"; rmdir "$mount_dir" || true' EXIT
           app="$mount_dir/dsh-launcher.app"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "0.2.8"
-          lipo -verify_arch "$ARCH" "$app/Contents/MacOS/dsh-launcher"
+          lipo "$app/Contents/MacOS/dsh-launcher" -verify_arch "$ARCH"
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign --display --verbose=4 "$app" 2>&1 | tee "$RUNNER_TEMP/dsh-launcher-signature.txt"
           grep -Fx 'Signature=adhoc' "$RUNNER_TEMP/dsh-launcher-signature.txt"
