@@ -1,8 +1,8 @@
-name: Test v0.2.8 macOS signing
+name: Test v0.2.8 Apple Silicon signing on macOS 26
 
 on:
   push:
-    branches: [test/macos-ad-hoc-v0.2.8]
+    branches: [test/macos-26-ad-hoc-v0.2.8]
 
 permissions:
   contents: read
@@ -18,17 +18,11 @@ jobs:
       matrix:
         include:
           - platform: macos
-            runner: macos-15
+            runner: macos-26
             target: aarch64-apple-darwin
             cache_key: macos-aarch64
             bundle_args: --bundles dmg
             arch: arm64
-          - platform: macos
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-            cache_key: macos-x86_64
-            bundle_args: --bundles dmg
-            arch: x86_64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
