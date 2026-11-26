@@ -1,0 +1,87 @@
+name: Test v0.2.8 macOS signing
+
+on:
+  push:
+    branches: [test/macos-ad-hoc-v0.2.8]
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "24"
+
+jobs:
+  build:
+    name: Verify v0.2.8 (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos
+            runner: macos-15
+            target: aarch64-apple-darwin
+            cache_key: macos-aarch64
+            bundle_args: --bundles dmg
+            arch: arm64
+          - platform: macos
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            cache_key: macos-x86_64
+            bundle_args: --bundles dmg
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install platform prerequisites
+        shell: bash
+        run: ./ci/install-${{ matrix.platform }}.sh
+      - uses: pnpm/action-setup@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.cache_key }}-release
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Package v0.2.8
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_SIGNING_IDENTITY: ${{ matrix.platform == 'macos' && '-' || '' }}
+        with:
+          args: --target ${{ matrix.target }} ${{ matrix.bundle_args }}
+      - name: Verify the app packaged in the DMG
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          shopt -s nullglob
+          images=(src-tauri/target/"$TARGET"/release/bundle/dmg/*_0.2.8_*.dmg)
+          test "${#images[@]}" -eq 1
+          hdiutil verify "${images[0]}"
+          mount_dir=$(mktemp -d)
+          trap 'rmdir "$mount_dir" || true' EXIT
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" "${images[0]}"
+          trap 'hdiutil detach "$mount_dir"; rmdir "$mount_dir" || true' EXIT
+          app="$mount_dir/dsh-launcher.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "0.2.8"
+          lipo -verify_arch "$ARCH" "$app/Contents/MacOS/dsh-launcher"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign --display --verbose=4 "$app" 2>&1 | tee "$RUNNER_TEMP/dsh-launcher-signature.txt"
+          grep -Fx 'Signature=adhoc' "$RUNNER_TEMP/dsh-launcher-signature.txt"
+          grep -E '^Sealed Resources version=' "$RUNNER_TEMP/dsh-launcher-signature.txt"
+      - name: Upload verified DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-launcher-v0.2.8-${{ matrix.arch }}
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*_0.2.8_*.dmg
+          if-no-files-found: error
+          retention-days: 14
