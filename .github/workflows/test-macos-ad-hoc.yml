@@ -1,8 +1,8 @@
-name: Test v0.2.8 Apple Silicon signing on macOS 26
+name: Test v0.2.8 Apple Silicon self-signed DMG
 
 on:
   push:
-    branches: [test/macos-26-ad-hoc-v0.2.8]
+    branches: [test/macos-self-signed-v0.2.8]
 
 permissions:
   contents: read
@@ -12,24 +12,17 @@ env:
 
 jobs:
   build:
-    name: Verify v0.2.8 (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macos
-            runner: macos-26
-            target: aarch64-apple-darwin
-            cache_key: macos-aarch64
-            bundle_args: --bundles dmg
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
+    name: Verify v0.2.8 (aarch64-apple-darwin)
+    runs-on: macos-26
     timeout-minutes: 40
+    env:
+      TARGET: aarch64-apple-darwin
+      SIGNING_IDENTITY: DSH Launcher v0.2.8 Test Signing
     steps:
       - uses: actions/checkout@v5
       - name: Install platform prerequisites
         shell: bash
-        run: ./ci/install-${{ matrix.platform }}.sh
+        run: ./ci/install-macos.sh
       - uses: pnpm/action-setup@v5
       - uses: actions/setup-node@v5
         with:
@@ -37,45 +30,70 @@ jobs:
           cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: ${{ matrix.cache_key }}-release
+          key: macos-aarch64-release
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
-      - name: Package v0.2.8
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APPLE_SIGNING_IDENTITY: ${{ matrix.platform == 'macos' && '-' || '' }}
-        with:
-          args: --target ${{ matrix.target }} ${{ matrix.bundle_args }}
+      - name: Build with a self-signed code-signing identity
+        shell: bash
+        run: |
+          umask 077
+          cert_dir=$(mktemp -d "$RUNNER_TEMP/dsh-signing.XXXXXXXX")
+          keychain="$cert_dir/signing.keychain-db"
+          openssl_cmd="$(brew --prefix openssl@3)/bin/openssl"
+          password=$("$openssl_cmd" rand -hex 24)
+          echo "::add-mask::$password"
+          trap 'security delete-keychain "$keychain" >/dev/null 2>&1 || true; rm -rf -- "$cert_dir"' EXIT
+          "$openssl_cmd" req -x509 -newkey rsa:2048 -noenc -sha256 -days 30 \
+            -subj "/CN=$SIGNING_IDENTITY" \
+            -addext 'basicConstraints=critical,CA:FALSE' \
+            -addext 'keyUsage=critical,digitalSignature' \
+            -addext 'extendedKeyUsage=codeSigning' \
+            -keyout "$cert_dir/signing.key" -out "$cert_dir/signing.crt"
+          "$openssl_cmd" pkcs12 -export -legacy -inkey "$cert_dir/signing.key" \
+            -in "$cert_dir/signing.crt" -name "$SIGNING_IDENTITY" \
+            -passout "pass:$password" -out "$cert_dir/signing.p12"
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$cert_dir/signing.p12" -f pkcs12 -k "$keychain" \
+            -P "$password" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$password" "$keychain" >/dev/null
+          previous_keychains=()
+          while IFS= read -r path; do
+            previous_keychains+=("$path")
+          done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')
+          security list-keychains -d user -s "$keychain" "${previous_keychains[@]}"
+          # This trust setting applies only to code signing on the disposable runner.
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign "$cert_dir/signing.crt"
+          security find-identity -v -p codesigning "$keychain"
+          APPLE_SIGNING_IDENTITY="$SIGNING_IDENTITY" pnpm exec tauri build --target "$TARGET" --bundles dmg
       - name: Verify the app packaged in the DMG
         shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          ARCH: ${{ matrix.arch }}
         run: |
           shopt -s nullglob
           images=(src-tauri/target/"$TARGET"/release/bundle/dmg/*_0.2.8_*.dmg)
           test "${#images[@]}" -eq 1
           hdiutil verify "${images[0]}"
+          codesign --verify --verbose=2 "${images[0]}"
           mount_dir=$(mktemp -d)
           trap 'rmdir "$mount_dir" || true' EXIT
           hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" "${images[0]}"
           trap 'hdiutil detach "$mount_dir"; rmdir "$mount_dir" || true' EXIT
           app="$mount_dir/dsh-launcher.app"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "0.2.8"
-          lipo "$app/Contents/MacOS/dsh-launcher" -verify_arch "$ARCH"
+          lipo "$app/Contents/MacOS/dsh-launcher" -verify_arch arm64
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign --display --verbose=4 "$app" 2>&1 | tee "$RUNNER_TEMP/dsh-launcher-signature.txt"
-          grep -Fx 'Signature=adhoc' "$RUNNER_TEMP/dsh-launcher-signature.txt"
+          grep -Fx "Authority=$SIGNING_IDENTITY" "$RUNNER_TEMP/dsh-launcher-signature.txt"
           grep -E '^Sealed Resources version=' "$RUNNER_TEMP/dsh-launcher-signature.txt"
       - name: Upload verified DMG
         uses: actions/upload-artifact@v4
         with:
-          name: dsh-launcher-v0.2.8-${{ matrix.arch }}
-          path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*_0.2.8_*.dmg
+          name: dsh-launcher-v0.2.8-self-signed-arm64
+          path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*_0.2.8_*.dmg
           if-no-files-found: error
           retention-days: 14
